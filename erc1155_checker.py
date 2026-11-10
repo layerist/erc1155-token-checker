@@ -17,6 +17,9 @@ Improvements over the previous version:
 - Adaptive batch-size learning across wallets
 - Cached contract objects per RPC endpoint
 - Fast abort of deterministic RPC errors before pointless failover retries
+- Rate-limit errors treated as transient rather than batch-size failures
+- Resume records checked for consistent balances and token counts
+- Contract bytecode checked at the selected historical/snapshot block
 - Read-only RPC queries only; no transactions or signing
 
 The script never needs private keys and never sends transactions.
@@ -335,10 +338,21 @@ class InvalidBatchResponse(ValueError):
 
 
 def is_retryable_rpc_error(exc: BaseException) -> bool:
-    """Return False for errors that another RPC retry is very unlikely to fix."""
+    """Distinguish transient RPC failures from contract or oversized-call errors.
+
+    In particular, a rate-limit response must not cause adaptive batch
+    splitting: splitting it would amplify the provider's overload.
+    """
     if isinstance(exc, InvalidBatchResponse):
         return False
     text = compact_error(exc).lower()
+    # Rate limits can contain "limit exceeded", which otherwise looks like a
+    # deterministic oversized batch. Prefer retry/failover for these errors.
+    if any(marker in text for marker in (
+        "rate limit", "rate-limit", "too many requests", "429",
+        "throttl", "quota exceeded", "request limit exceeded",
+    )):
+        return True
     deterministic_markers = (
         "execution reverted",
         "invalid opcode",
@@ -348,8 +362,8 @@ def is_retryable_rpc_error(exc: BaseException) -> bool:
         "request entity too large",
         "payload too large",
         "batch limit",
-        "limit exceeded",
         "too many results",
+        "query returned more than",
     )
     return not any(marker in text for marker in deterministic_markers)
 
@@ -545,9 +559,18 @@ def repair_truncated_jsonl_tail(path: Path) -> bool:
     try:
         json.loads(tail.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        backup = path.with_suffix(path.suffix + ".truncated")
-        if not backup.exists():
-            shutil.copyfile(path, backup)
+        # Always retain a copy of the specific damaged file. Reusing an old
+        # .truncated backup would discard evidence from later interrupted runs.
+        base_backup = path.with_suffix(path.suffix + ".truncated")
+        suffix = 0
+        while True:
+            backup = base_backup if suffix == 0 else Path(f"{base_backup}.{suffix}")
+            try:
+                with backup.open("xb") as destination, path.open("rb") as original:
+                    shutil.copyfileobj(original, destination)
+                break
+            except FileExistsError:
+                suffix += 1
         with path.open("r+b") as handle:
             handle.truncate(last_newline + 1)
         LOG.warning(
@@ -619,6 +642,39 @@ def load_resume_state(path: Path) -> ResumeState:
             if not isinstance(item.get("ok"), bool):
                 raise ValueError(f"Invalid wallet status in JSONL at {path}:{line_number}")
             if item["ok"]:
+                # Never silently skip a wallet based on a syntactically valid
+                # but incomplete or inconsistent success record.
+                tokens = item.get("tokens")
+                count = item.get("positive_balance_count")
+                units = item.get("total_token_units")
+                if (
+                    not isinstance(tokens, list)
+                    or type(count) is not int
+                    or type(units) is not int
+                    or count != len(tokens)
+                    or units < 0
+                ):
+                    raise ValueError(f"Invalid successful wallet totals at {path}:{line_number}")
+                total = 0
+                seen_ids: set[int] = set()
+                for token in tokens:
+                    if not isinstance(token, dict):
+                        raise ValueError(f"Invalid token entry at {path}:{line_number}")
+                    token_id = token.get("token_id")
+                    balance = token.get("balance")
+                    if (
+                        type(token_id) is not int
+                        or not 0 <= token_id <= MAX_UINT256
+                        or token_id in seen_ids
+                        or type(balance) is not int
+                        or balance <= 0
+                        or balance > MAX_UINT256
+                    ):
+                        raise ValueError(f"Invalid token balance at {path}:{line_number}")
+                    seen_ids.add(token_id)
+                    total += balance
+                if total != units or count > metadata.get("token_count", -1):
+                    raise ValueError(f"Inconsistent successful wallet totals at {path}:{line_number}")
                 completed.add(wallet.lower())
 
     return ResumeState(completed_wallets=completed, metadata=metadata)
@@ -631,6 +687,7 @@ def validate_resume_metadata(
     contract: str,
     chain_id: int,
     token_hash: str,
+    token_count: int,
 ) -> None:
     if metadata is None:
         raise ValueError(
@@ -644,6 +701,7 @@ def validate_resume_metadata(
         "contract": contract,
         "chain_id": chain_id,
         "token_set_hash": token_hash,
+        "token_count": token_count,
     }
     mismatches: list[str] = []
     for key, value in expected.items():
@@ -654,6 +712,9 @@ def validate_resume_metadata(
             same = actual == value
         if not same:
             mismatches.append(f"{key}: existing={actual!r}, requested={value!r}")
+    block = metadata.get("block")
+    if type(block) is not int or block < 0:
+        mismatches.append(f"block: invalid fixed snapshot {block!r}")
     if mismatches:
         raise ValueError("Resume output belongs to another scan: " + "; ".join(mismatches))
 
@@ -713,14 +774,16 @@ class ResultWriter:
             self.handle.flush()
 
 
-def ensure_contract(pool: RpcPool, address: str) -> None:
-    code = pool.call(lambda w3: w3.eth.get_code(address), "eth_getCode")
+def ensure_contract(pool: RpcPool, address: str, block_identifier: int | str = "latest") -> None:
+    # Check the same block used for balance calls. A contract may exist at
+    # latest but not at an older explicitly requested block.
+    code = pool.call(
+        lambda w3: w3.eth.get_code(address, block_identifier=block_identifier),
+        f"eth_getCode block={block_identifier}",
+        retryable=is_retryable_rpc_error,
+    )
     if not code or len(bytes(code)) == 0:
-        raise ValueError(f"No contract bytecode at {address}")
-
-
-def make_contract(w3: Web3, address: str, abi: list[dict[str, Any]]):
-    return w3.eth.contract(address=address, abi=abi)
+        raise ValueError(f"No contract bytecode at {address} at block {block_identifier}")
 
 
 def fetch_batch(
@@ -994,8 +1057,6 @@ def process(args: argparse.Namespace) -> None:
             raise ValueError("--invalid-wallets-output must be distinct from input and output files")
     write_invalid_wallets(args.invalid_wallets_output, invalid_wallets)
 
-    if args.clear_output:
-        output_path.unlink(missing_ok=True)
     if args.resume and args.format != "jsonl":
         raise ValueError("--resume is supported only with --format jsonl")
     if (
@@ -1025,22 +1086,22 @@ def process(args: argparse.Namespace) -> None:
         retry_sleep=args.retry_sleep,
         cooldown_base=args.rpc_cooldown,
     )
-    ensure_contract(pool, contract_address)
-
     effective_chain_id = pool.chain_id
     t_hash = token_set_hash(token_ids)
     scan_id = scan_identity(contract_address, effective_chain_id, t_hash)
 
-    if args.resume:
+    if args.resume and resume_state.metadata is not None:
         validate_resume_metadata(
             resume_state.metadata,
             scan_id=scan_id,
             contract=contract_address,
             chain_id=effective_chain_id,
             token_hash=t_hash,
+            token_count=len(token_ids),
         )
 
     block_identifier = resolve_block(args, pool, resume_state.metadata)
+    ensure_contract(pool, contract_address, block_identifier)
 
     metadata = {
         "schema": JSONL_SCHEMA,
@@ -1127,6 +1188,10 @@ def process(args: argparse.Namespace) -> None:
                 "timestamp": int(time.time()),
             }
 
+    # Avoid deleting existing output until RPC, identity, block and contract
+    # checks have all succeeded. --clear-output remains an explicit replace.
+    if args.clear_output:
+        output_path.unlink(missing_ok=True)
     write_metadata = args.format == "jsonl" and (not output_path.exists() or output_path.stat().st_size == 0)
     with ResultWriter(
         args.output,
@@ -1273,8 +1338,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
-    args = parse_args()
     try:
+        args = parse_args()
         setup_logging(args.log_level)
         if args.resume and args.clear_output:
             raise ValueError("--resume and --clear-output cannot be used together")

@@ -39,7 +39,8 @@ import shutil
 import sys
 import time
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence, TypeVar
@@ -996,24 +997,31 @@ def bounded_executor_map(
     *,
     max_pending: int,
 ) -> Iterator[Any]:
-    """Map without eagerly submitting an arbitrarily large wallet list."""
+    """Map with bounded submission while preserving input/result order.
+
+    Futures are consumed in submission order. Workers still execute concurrently,
+    but completion timing can no longer reorder wallet rows in the output file.
+    """
+    if max_pending <= 0:
+        raise ValueError("max_pending must be greater than zero")
+
     iterator = iter(items)
-    pending: set[Future[Any]] = set()
-    limit = max(1, max_pending)
+    pending: deque[Future[Any]] = deque()
 
     def fill() -> None:
-        while len(pending) < limit:
+        while len(pending) < max_pending:
             try:
                 item = next(iterator)
             except StopIteration:
                 return
-            pending.add(executor.submit(fn, item))
+            pending.append(executor.submit(fn, item))
 
     fill()
     while pending:
-        done, pending = wait(pending, return_when=FIRST_COMPLETED)
-        for future in done:
-            yield future.result()
+        # result() waits only for the oldest submitted task; later tasks continue
+        # running in parallel while preserving deterministic output ordering.
+        future = pending.popleft()
+        yield future.result()
         fill()
 
 def process(args: argparse.Namespace) -> None:

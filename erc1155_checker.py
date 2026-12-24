@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ERC-1155 balance checker v3.
+ERC-1155 balance checker v4.
 
 Improvements over the previous version:
 - Web3.py 6/7 compatible API usage
@@ -20,6 +20,8 @@ Improvements over the previous version:
 - Rate-limit errors treated as transient rather than batch-size failures
 - Resume records checked for consistent balances and token counts
 - Contract bytecode checked at the selected historical/snapshot block
+- Strict balance validation and resume token-set verification
+- Safer output path checks and nonzero exit status for incomplete scans
 - Read-only RPC queries only; no transactions or signing
 
 The script never needs private keys and never sends transactions.
@@ -131,8 +133,8 @@ class RpcPool:
             try:
                 provider = Web3.HTTPProvider(url, request_kwargs={"timeout": timeout})
                 w3 = Web3(provider)
-                if not is_connected(w3):
-                    raise ConnectionError("is_connected returned false")
+                # A successful chain-ID/block query already proves connectivity.
+                # web3_clientVersion (used by is_connected) is blocked by some RPCs.
                 chain_id = int(w3.eth.chain_id)
                 if expected_chain_id is not None and chain_id != expected_chain_id:
                     raise ValueError(
@@ -279,13 +281,6 @@ def setup_logging(level: str) -> None:
     )
 
 
-def is_connected(w3: Web3) -> bool:
-    method = getattr(w3, "is_connected", None) or getattr(w3, "isConnected", None)
-    if method is None:
-        raise RuntimeError("Unsupported Web3.py version")
-    return bool(method())
-
-
 def to_checksum_address(value: str) -> str:
     method = getattr(Web3, "to_checksum_address", None) or getattr(Web3, "toChecksumAddress", None)
     if method is None:
@@ -334,8 +329,20 @@ def compact_error(exc: BaseException | None) -> str:
     return text[:500]
 
 
-class InvalidBatchResponse(ValueError):
+class InvalidBalanceResponse(ValueError):
+    """The RPC returned a malformed ERC-1155 balance."""
+
+
+class InvalidBatchResponse(InvalidBalanceResponse):
     """The contract returned a malformed balanceOfBatch result."""
+
+
+def checked_balance(value: Any) -> int:
+    # Web3 ABI decoding should return integers, never numeric strings,
+    # floats, booleans or negative numbers. Do not silently coerce them.
+    if type(value) is not int or not 0 <= value <= MAX_UINT256:
+        raise InvalidBalanceResponse("Invalid uint256 balance returned by RPC")
+    return value
 
 
 def is_retryable_rpc_error(exc: BaseException) -> bool:
@@ -344,15 +351,22 @@ def is_retryable_rpc_error(exc: BaseException) -> bool:
     In particular, a rate-limit response must not cause adaptive batch
     splitting: splitting it would amplify the provider's overload.
     """
-    if isinstance(exc, InvalidBatchResponse):
+    if isinstance(exc, InvalidBalanceResponse):
         return False
-    text = compact_error(exc).lower()
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status == 429:
+        return True
+    if status == 413:
+        return False
+    # Classify using the entire message (the log rendering is truncated).
+    text = HTTP_URL_PATTERN.sub("<rpc URL>", str(exc)).lower()
     # Rate limits can contain "limit exceeded", which otherwise looks like a
     # deterministic oversized batch. Prefer retry/failover for these errors.
     if any(marker in text for marker in (
-        "rate limit", "rate-limit", "too many requests", "429",
+        "rate limit", "rate-limit", "too many requests",
         "throttl", "quota exceeded", "request limit exceeded",
-    )):
+    )) or re.search(r"\b429\b", text):
         return True
     deterministic_markers = (
         "execution reverted",
@@ -361,6 +375,8 @@ def is_retryable_rpc_error(exc: BaseException) -> bool:
         "gas required exceeds allowance",
         "response size exceeded",
         "request entity too large",
+        "request too large",
+        "content too large",
         "payload too large",
         "batch limit",
         "too many results",
@@ -420,6 +436,11 @@ def normalize_token_ids(values: Iterable[int]) -> list[int]:
     return sorted(result)
 
 
+def parse_integer(value: str) -> int:
+    """Parse decimal (including leading zeros) or Python-prefixed integers."""
+    return int(value, 10 if re.fullmatch(r"[+-]?[0-9]+", value) else 0)
+
+
 def parse_token_file(path_value: str | None) -> list[int]:
     if not path_value:
         return []
@@ -434,7 +455,7 @@ def parse_token_file(path_value: str | None) -> list[int]:
                 continue
             for part in clean.replace(",", " ").split():
                 try:
-                    values.append(int(part, 10 if re.fullmatch(r"[+-]?[0-9]+", part) else 0))
+                    values.append(parse_integer(part))
                 except ValueError as exc:
                     raise ValueError(f"Invalid token ID at {path}:{line_number}: {part!r}") from exc
     return values
@@ -490,7 +511,8 @@ def read_wallets(path_value: str, *, strict: bool) -> tuple[list[str], list[dict
             clean = line.split("#", 1)[0].strip()
             if not clean:
                 continue
-            raw = clean.replace(",", " ").split()[0]
+            fields = clean.replace(",", " ").split()
+            raw = fields[0] if fields else clean
             try:
                 wallet = validate_address(raw, "wallet address")
             except ValueError as exc:
@@ -558,7 +580,9 @@ def repair_truncated_jsonl_tail(path: Path) -> bool:
         tail = handle.read()
 
     try:
-        json.loads(tail.decode("utf-8-sig"))
+        decoded_tail = tail.decode("utf-8-sig")
+        if decoded_tail.strip():
+            json.loads(decoded_tail)
     except (UnicodeDecodeError, json.JSONDecodeError):
         # Always retain a copy of the specific damaged file. Reusing an old
         # .truncated backup would discard evidence from later interrupted runs.
@@ -587,11 +611,14 @@ def repair_truncated_jsonl_tail(path: Path) -> bool:
     return True
 
 
-def load_resume_state(path: Path) -> ResumeState:
+def load_resume_state(
+    path: Path, *, token_ids: Sequence[int] | None = None
+) -> ResumeState:
     if not path.exists() or path.stat().st_size == 0:
         return ResumeState(completed_wallets=set(), metadata=None)
 
     completed: set[str] = set()
+    allowed_ids = set(token_ids) if token_ids is not None else None
     metadata: dict[str, Any] | None = None
     with path.open("r", encoding="utf-8-sig") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -609,8 +636,16 @@ def load_resume_state(path: Path) -> ResumeState:
 
             if "_meta" in item:
                 new_metadata = item["_meta"]
-                if not isinstance(new_metadata, dict):
-                    raise ValueError(f"Invalid scan metadata at {path}:{line_number}")
+                if (
+                    not isinstance(new_metadata, dict)
+                    or type(new_metadata.get("token_count")) is not int
+                    or new_metadata["token_count"] <= 0
+                    or type(new_metadata.get("block")) is not int
+                    or new_metadata["block"] < 0
+                    or type(new_metadata.get("chain_id")) is not int
+                    or new_metadata["chain_id"] < 0
+                ):
+                    raise ValueError(f"Invalid fixed-snapshot metadata at {path}:{line_number}")
                 if metadata is None:
                     if completed:
                         raise ValueError(f"Scan metadata must precede wallet rows in {path}")
@@ -632,7 +667,7 @@ def load_resume_state(path: Path) -> ResumeState:
                 "checked_token_count": metadata.get("token_count"),
             }
             if any(
-                item.get(key) != value
+                type(item.get(key)) is not type(value) or item.get(key) != value
                 for key, value in required.items()
             ):
                 raise ValueError(f"Wallet row metadata mismatch at {path}:{line_number}")
@@ -667,6 +702,7 @@ def load_resume_state(path: Path) -> ResumeState:
                         type(token_id) is not int
                         or not 0 <= token_id <= MAX_UINT256
                         or token_id in seen_ids
+                        or (allowed_ids is not None and token_id not in allowed_ids)
                         or type(balance) is not int
                         or balance <= 0
                         or balance > MAX_UINT256
@@ -710,7 +746,7 @@ def validate_resume_metadata(
         if key == "contract" and isinstance(actual, str):
             same = actual.lower() == str(value).lower()
         else:
-            same = actual == value
+            same = type(actual) is type(value) and actual == value
         if not same:
             mismatches.append(f"{key}: existing={actual!r}, requested={value!r}")
     block = metadata.get("block")
@@ -743,7 +779,6 @@ class ResultWriter:
 
     def close(self) -> None:
         if not self.handle.closed:
-            self.handle.flush()
             self.handle.close()
 
     def __enter__(self) -> "ResultWriter":
@@ -802,11 +837,11 @@ def fetch_batch(
         values = contract.functions.balanceOfBatch(addresses, list(token_ids)).call(
             block_identifier=block_identifier
         )
-        if len(values) != len(token_ids):
+        if not isinstance(values, (list, tuple)) or len(values) != len(token_ids):
             raise InvalidBatchResponse(
-                f"balanceOfBatch returned {len(values)} values for {len(token_ids)} IDs"
+                f"balanceOfBatch returned an invalid response for {len(token_ids)} IDs"
             )
-        return [int(value) for value in values]
+        return [checked_balance(value) for value in values]
 
     return pool.call(
         invoke,
@@ -825,7 +860,7 @@ def fetch_single(
 ) -> int:
     def invoke(w3: Web3) -> int:
         contract = pool.get_contract(w3, contract_address, abi)
-        return int(
+        return checked_balance(
             contract.functions.balanceOf(wallet, token_id).call(
                 block_identifier=block_identifier
             )
@@ -900,11 +935,14 @@ def fetch_chunk_adaptive(
             )
             return left + right
 
-    token_id = int(token_ids[0])
-    balance = fetch_single(
-        pool, contract_address, abi, wallet, token_id, block_identifier
-    )
-    return [(token_id, balance)] if balance > 0 else []
+    found = []
+    for token_id in token_ids:
+        balance = fetch_single(
+            pool, contract_address, abi, wallet, token_id, block_identifier
+        )
+        if balance > 0:
+            found.append((token_id, balance))
+    return found
 
 
 def scan_wallet(
@@ -920,6 +958,8 @@ def scan_wallet(
     batch_sizer: AdaptiveBatchSizer,
 ) -> list[tuple[int, int]]:
     found: list[tuple[int, int]] = []
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be greater than zero")
     position = 0
     while position < len(token_ids):
         effective_size = 1 if no_batch else min(chunk_size, batch_sizer.get())
@@ -967,14 +1007,14 @@ def resolve_block(
     if args.block == "snapshot":
         if args.resume and resume_metadata is not None:
             existing_block = resume_metadata.get("block")
-            if not isinstance(existing_block, int):
+            if type(existing_block) is not int or existing_block < 0:
                 raise ValueError("Resume metadata does not contain a valid fixed snapshot block")
             LOG.info("Reusing snapshot block from output: %s", existing_block)
             return existing_block
         return pool.call(lambda w3: int(w3.eth.block_number), "get snapshot block")
 
     try:
-        block = int(args.block, 10 if re.fullmatch(r"[+]?[0-9]+", args.block) else 0)
+        block = parse_integer(args.block)
     except ValueError as exc:
         raise ValueError("--block must be 'snapshot', 'latest', or an integer") from exc
     if block < 0:
@@ -987,7 +1027,6 @@ def resolve_block(
                 f"Resume output uses block {existing_block}, but --block requested {block}"
             )
     return block
-
 
 
 def bounded_executor_map(
@@ -1024,7 +1063,23 @@ def bounded_executor_map(
         yield future.result()
         fill()
 
-def process(args: argparse.Namespace) -> None:
+
+def paths_collide(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def process(args: argparse.Namespace) -> int:
+    if args.resume and args.clear_output:
+        raise ValueError("--resume and --clear-output cannot be used together")
+    if args.resume and args.format != "jsonl":
+        raise ValueError("--resume is supported only with --format jsonl")
+    if args.resume and args.block == "latest":
+        raise ValueError("--resume cannot be combined with --block latest")
     if args.chunk_size <= 0:
         raise ValueError("--chunk-size must be greater than zero")
     if args.retries <= 0:
@@ -1047,26 +1102,21 @@ def process(args: argparse.Namespace) -> None:
 
     abi = load_abi(args.abi)
     wallets, invalid_wallets = read_wallets(args.wallets, strict=args.strict_wallets)
-    if not wallets:
-        raise ValueError("No valid wallet addresses found")
     output_path = Path(args.output)
     input_paths = [Path(args.wallets)]
     if args.token_file:
         input_paths.append(Path(args.token_file))
     if args.abi:
         input_paths.append(Path(args.abi))
-    if any(output_path.resolve() == source.resolve() for source in input_paths):
+    if any(paths_collide(output_path, source) for source in input_paths):
         raise ValueError("--output must not overwrite a wallet, token, or ABI input file")
     if args.invalid_wallets_output:
         report_path = Path(args.invalid_wallets_output)
-        if report_path.resolve() == output_path.resolve() or any(
-            report_path.resolve() == source.resolve() for source in input_paths
+        if paths_collide(report_path, output_path) or any(
+            paths_collide(report_path, source) for source in input_paths
         ):
             raise ValueError("--invalid-wallets-output must be distinct from input and output files")
-    write_invalid_wallets(args.invalid_wallets_output, invalid_wallets)
-
-    if args.resume and args.format != "jsonl":
-        raise ValueError("--resume is supported only with --format jsonl")
+    # Validate mode and destination before writing auxiliary output.
     if (
         args.format == "jsonl"
         and output_path.exists()
@@ -1080,9 +1130,13 @@ def process(args: argparse.Namespace) -> None:
             "This prevents accidental mixing of unrelated scans."
         )
 
+    write_invalid_wallets(args.invalid_wallets_output, invalid_wallets)
+    if not wallets:
+        raise ValueError("No valid wallet addresses found")
+
     if args.resume:
         repair_truncated_jsonl_tail(output_path)
-        resume_state = load_resume_state(output_path)
+        resume_state = load_resume_state(output_path, token_ids=token_ids)
     else:
         resume_state = ResumeState(set(), None)
 
@@ -1200,7 +1254,11 @@ def process(args: argparse.Namespace) -> None:
     # checks have all succeeded. --clear-output remains an explicit replace.
     if args.clear_output:
         output_path.unlink(missing_ok=True)
-    write_metadata = args.format == "jsonl" and (not output_path.exists() or output_path.stat().st_size == 0)
+    write_metadata = args.format == "jsonl" and (
+        args.resume and resume_state.metadata is None
+        or not output_path.exists()
+        or output_path.stat().st_size == 0
+    )
     with ResultWriter(
         args.output,
         args.format,
@@ -1263,6 +1321,7 @@ def process(args: argparse.Namespace) -> None:
         time.monotonic() - started,
     )
     LOG.info("RPC health | %s", pool.health_summary())
+    return 1 if failed else 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -1270,7 +1329,10 @@ def parse_args() -> argparse.Namespace:
         description="Check ERC-1155 balances for many wallets and token IDs."
     )
     parser.add_argument("--contract", required=True, help="ERC-1155 contract address")
-    parser.add_argument("--tokens", type=int, nargs="*", help="Token IDs")
+    parser.add_argument(
+        "--tokens", type=parse_integer, nargs="*",
+        help="Token IDs (decimal or prefixed hexadecimal)",
+    )
     parser.add_argument("--token-file", help="Text file containing token IDs")
     parser.add_argument("--wallets", default="wallet_addresses.txt", help="Wallet file")
     parser.add_argument("--output", default="wallet_tokens.jsonl", help="Output path")
@@ -1349,16 +1411,15 @@ def main() -> int:
     try:
         args = parse_args()
         setup_logging(args.log_level)
-        if args.resume and args.clear_output:
-            raise ValueError("--resume and --clear-output cannot be used together")
-        process(args)
-        return 0
+        return process(args)
     except KeyboardInterrupt:
         LOG.warning("Interrupted by user")
         return 130
     except Exception as exc:
         if logging.getLogger().handlers:
-            LOG.exception("Fatal error: %s", compact_error(exc))
+            # A raw traceback can expose authenticated RPC URLs in exception
+            # messages, including chained HTTP errors.
+            LOG.error("Fatal error: %s", compact_error(exc))
         else:
             print(f"Fatal error: {compact_error(exc)}", file=sys.stderr)
         return 1

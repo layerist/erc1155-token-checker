@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ERC-1155 balance checker v4.
+ERC-1155 balance checker v5.
 
 Improvements over the previous version:
 - Web3.py 6/7 compatible API usage
@@ -22,6 +22,8 @@ Improvements over the previous version:
 - Contract bytecode checked at the selected historical/snapshot block
 - Strict balance validation and resume token-set verification
 - Safer output path checks and nonzero exit status for incomplete scans
+- Cooldown-safe concurrent RPC failover and cancellable retry waits
+- Non-destructive resume validation and conflicting-success detection
 - Read-only RPC queries only; no transactions or signing
 
 The script never needs private keys and never sends transactions.
@@ -43,15 +45,14 @@ import time
 import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence, TypeVar
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from web3 import Web3
-
-load_dotenv()
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 T = TypeVar("T")
 LOG = logging.getLogger("erc1155_checker")
@@ -101,7 +102,8 @@ class RpcEndpoint:
     failures: int = 0
     cooldown_until: float = 0.0
     successes: int = 0
-    contracts: dict[str, Any] | None = None
+    contracts: dict[str, Any] = field(default_factory=dict)
+    failure_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -128,9 +130,16 @@ class RpcPool:
         self._endpoint_by_web3_id: dict[int, RpcEndpoint] = {}
         self._index = 0
         self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._cancelled = threading.Event()
 
         for url in unique_preserving_order(urls):
             try:
+                parsed = urlsplit(url)
+                if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                    raise ValueError("RPC URL must be an absolute HTTP or HTTPS URL")
+                # Accessing port also rejects malformed port numbers.
+                _ = parsed.port
                 provider = Web3.HTTPProvider(url, request_kwargs={"timeout": timeout})
                 w3 = Web3(provider)
                 # A successful chain-ID/block query already proves connectivity.
@@ -141,7 +150,7 @@ class RpcPool:
                         f"unexpected chain ID {chain_id}, expected {expected_chain_id}"
                     )
                 block = int(w3.eth.block_number)
-                endpoint = RpcEndpoint(url=url, w3=w3, chain_id=chain_id, contracts={})
+                endpoint = RpcEndpoint(url=url, w3=w3, chain_id=chain_id)
                 self._endpoints.append(endpoint)
                 self._endpoint_by_web3_id[id(w3)] = endpoint
                 LOG.info(
@@ -164,9 +173,17 @@ class RpcPool:
     def chain_id(self) -> int:
         return self._endpoints[0].chain_id
 
-    def _next_ready_endpoint(self) -> RpcEndpoint:
-        while True:
-            with self._lock:
+    def cancel(self) -> None:
+        """Wake retrying workers and prevent further RPC attempts."""
+        with self._condition:
+            self._cancelled.set()
+            self._condition.notify_all()
+
+    def _next_ready_endpoint(self) -> tuple[RpcEndpoint, int]:
+        with self._condition:
+            while True:
+                if self._cancelled.is_set():
+                    raise ScanCancelled("Scan cancelled")
                 now = time.monotonic()
                 count = len(self._endpoints)
 
@@ -175,27 +192,31 @@ class RpcPool:
                     endpoint = self._endpoints[index]
                     if endpoint.cooldown_until <= now:
                         self._index = (index + 1) % count
-                        return endpoint
+                        return endpoint, endpoint.failure_generation
 
                 earliest = min(self._endpoints, key=lambda item: item.cooldown_until)
                 sleep_for = max(0.0, earliest.cooldown_until - now)
+                # A concurrent request can make an endpoint ready sooner.
+                self._condition.wait(timeout=sleep_for)
 
-            if sleep_for > 0:
-                LOG.debug("All RPC endpoints cooling down; sleeping %.2fs", sleep_for)
-                time.sleep(sleep_for)
-
-    def _mark_success(self, endpoint: RpcEndpoint) -> None:
-        with self._lock:
+    def _mark_success(self, endpoint: RpcEndpoint, generation: int) -> None:
+        with self._condition:
             endpoint.successes += 1
-            endpoint.failures = 0
-            endpoint.cooldown_until = 0.0
+            # A request started before a more recent failure must not clear
+            # that failure's cooldown merely because it finished later.
+            if endpoint.failure_generation == generation:
+                endpoint.failures = 0
+                endpoint.cooldown_until = 0.0
+                self._condition.notify_all()
 
     def _mark_failure(self, endpoint: RpcEndpoint) -> None:
-        with self._lock:
+        with self._condition:
             endpoint.failures += 1
+            endpoint.failure_generation += 1
             exponent = min(endpoint.failures - 1, 6)
             cooldown = min(self.cooldown_base * (2**exponent), MAX_RPC_COOLDOWN)
             endpoint.cooldown_until = time.monotonic() + cooldown
+            self._condition.notify_all()
 
     def call(
         self,
@@ -204,14 +225,15 @@ class RpcPool:
         *,
         retryable: Callable[[BaseException], bool] | None = None,
     ) -> T:
-        last_error: BaseException | None = None
+        last_error: Exception | None = None
+        should_retry = True
         attempts = max(1, self.retries) * len(self._endpoints)
 
         for attempt in range(1, attempts + 1):
-            endpoint = self._next_ready_endpoint()
+            endpoint, generation = self._next_ready_endpoint()
             try:
                 result = fn(endpoint.w3)
-                self._mark_success(endpoint)
+                self._mark_success(endpoint, generation)
                 return result
             except Exception as exc:
                 last_error = exc
@@ -236,13 +258,20 @@ class RpcPool:
                     attempts,
                     compact_error(exc),
                 )
-                if attempt < attempts:
-                    rounds = (attempt - 1) // max(1, len(self._endpoints))
+                # Try available fallback RPCs immediately; back off only
+                # after a complete round of attempts.
+                if attempt < attempts and attempt % len(self._endpoints) == 0:
+                    rounds = (attempt - 1) // len(self._endpoints)
                     delay = self.retry_sleep * (2 ** min(rounds, 6))
                     if delay > 0:
-                        time.sleep(delay + random.uniform(0, min(0.25, delay / 2 + 0.01)))
+                        wait = delay + random.uniform(0, min(0.25, delay / 2 + 0.01))
+                        if self._cancelled.wait(wait):
+                            raise ScanCancelled("Scan cancelled")
 
-        raise RuntimeError(f"{description} failed: {compact_error(last_error)}") from last_error
+        raise RpcCallError(
+            f"{description} failed: {compact_error(last_error)}",
+            retryable=should_retry,
+        ) from last_error
 
     def get_contract(self, w3: Web3, address: str, abi: list[dict[str, Any]]):
         endpoint = self._endpoint_by_web3_id.get(id(w3))
@@ -251,8 +280,6 @@ class RpcPool:
 
         key = address.lower()
         with self._lock:
-            if endpoint.contracts is None:
-                endpoint.contracts = {}
             contract = endpoint.contracts.get(key)
             if contract is None:
                 contract = w3.eth.contract(address=address, abi=abi)
@@ -276,9 +303,13 @@ def setup_logging(level: str) -> None:
     if not isinstance(numeric, int):
         raise ValueError(f"Invalid log level: {level}")
     logging.basicConfig(
-        level=numeric,
+        level=max(numeric, logging.WARNING),
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
+    LOG.setLevel(numeric)
+    # Transport DEBUG logs may include authenticated URLs or HTTP paths.
+    for name in ("web3", "urllib3", "requests", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(max(numeric, logging.WARNING))
 
 
 def to_checksum_address(value: str) -> str:
@@ -329,6 +360,18 @@ def compact_error(exc: BaseException | None) -> str:
     return text[:500]
 
 
+class ScanCancelled(RuntimeError):
+    """The main thread requested that running workers stop."""
+
+
+class RpcCallError(RuntimeError):
+    """An RPC call failed after its retry policy was applied."""
+
+    def __init__(self, message: str, *, retryable: bool) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
 class InvalidBalanceResponse(ValueError):
     """The RPC returned a malformed ERC-1155 balance."""
 
@@ -351,7 +394,9 @@ def is_retryable_rpc_error(exc: BaseException) -> bool:
     In particular, a rate-limit response must not cause adaptive batch
     splitting: splitting it would amplify the provider's overload.
     """
-    if isinstance(exc, InvalidBalanceResponse):
+    if isinstance(exc, RpcCallError):
+        return exc.retryable
+    if isinstance(exc, (InvalidBalanceResponse, ContractLogicError, BadFunctionCallOutput)):
         return False
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
@@ -422,18 +467,16 @@ def iter_chunks(items: Sequence[int], size: int) -> Iterator[list[int]]:
 
 
 def normalize_token_ids(values: Iterable[int]) -> list[int]:
-    result: list[int] = []
     seen: set[int] = set()
-    for raw in values:
-        token_id = int(raw)
+    for token_id in values:
+        if type(token_id) is not int:
+            raise ValueError(f"Token ID must be an integer: {token_id!r}")
         if token_id < 0:
             raise ValueError(f"Token ID cannot be negative: {token_id}")
         if token_id > MAX_UINT256:
             raise ValueError(f"Token ID exceeds uint256 range: {token_id}")
-        if token_id not in seen:
-            seen.add(token_id)
-            result.append(token_id)
-    return sorted(result)
+        seen.add(token_id)
+    return sorted(seen)
 
 
 def parse_integer(value: str) -> int:
@@ -531,14 +574,13 @@ def read_wallets(path_value: str, *, strict: bool) -> tuple[list[str], list[dict
 
 
 def write_invalid_wallets(path_value: str | None, invalid_wallets: list[dict[str, Any]]) -> None:
-    if not path_value or not invalid_wallets:
+    if not path_value:
         return
     path = Path(path_value)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "\n".join(json.dumps(item, ensure_ascii=False) for item in invalid_wallets) + "\n",
-        encoding="utf-8",
-    )
+    with path.open("w", encoding="utf-8") as handle:
+        for item in invalid_wallets:
+            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
     LOG.info("Invalid-wallet report written: %s (%s rows)", path, len(invalid_wallets))
 
 
@@ -580,7 +622,7 @@ def repair_truncated_jsonl_tail(path: Path) -> bool:
         tail = handle.read()
 
     try:
-        decoded_tail = tail.decode("utf-8-sig")
+        decoded_tail = tail.decode("utf-8-sig" if last_newline < 0 else "utf-8")
         if decoded_tail.strip():
             json.loads(decoded_tail)
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -612,21 +654,26 @@ def repair_truncated_jsonl_tail(path: Path) -> bool:
 
 
 def load_resume_state(
-    path: Path, *, token_ids: Sequence[int] | None = None
+    path: Path, *, token_ids: Sequence[int] | None = None,
+    allow_truncated_tail: bool = False,
 ) -> ResumeState:
     if not path.exists() or path.stat().st_size == 0:
         return ResumeState(completed_wallets=set(), metadata=None)
 
     completed: set[str] = set()
+    success_hashes: dict[str, str] = {}
     allowed_ids = set(token_ids) if token_ids is not None else None
     metadata: dict[str, Any] | None = None
-    with path.open("r", encoding="utf-8-sig") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
+    with path.open("rb") as handle:
+        for line_number, raw_line in enumerate(handle, 1):
             try:
+                line = raw_line.decode("utf-8-sig" if line_number == 1 else "utf-8")
+                if not line.strip():
+                    continue
                 item = json.loads(line)
-            except json.JSONDecodeError as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if allow_truncated_tail and not raw_line.endswith(b"\n"):
+                    break
                 raise ValueError(
                     f"Malformed JSONL at {path}:{line_number}; refusing unsafe resume"
                 ) from exc
@@ -712,7 +759,17 @@ def load_resume_state(
                     total += balance
                 if total != units or count > metadata.get("token_count", -1):
                     raise ValueError(f"Inconsistent successful wallet totals at {path}:{line_number}")
-                completed.add(wallet.lower())
+                key = wallet.lower()
+                # Redundant identical success rows are safe, but conflicting
+                # balances for the same fixed snapshot must not be ignored.
+                normalized = sorted((token["token_id"], token["balance"]) for token in tokens)
+                fingerprint = hashlib.sha256(
+                    json.dumps(normalized, separators=(",", ":")).encode("ascii")
+                ).hexdigest()
+                previous = success_hashes.setdefault(key, fingerprint)
+                if previous != fingerprint:
+                    raise ValueError(f"Conflicting successful wallet rows at {path}:{line_number}")
+                completed.add(key)
 
     return ResumeState(completed_wallets=completed, metadata=metadata)
 
@@ -897,9 +954,8 @@ def fetch_chunk_adaptive(
                 for token_id, balance in zip(token_ids, balances)
                 if balance > 0
             ]
-        except Exception as exc:
-            root = exc.__cause__ if exc.__cause__ is not None else exc
-            if is_retryable_rpc_error(root):
+        except RpcCallError as exc:
+            if exc.retryable:
                 # Transport/rate-limit failures are not cured by recursively
                 # multiplying the number of eth_call requests.
                 raise
@@ -911,7 +967,7 @@ def fetch_chunk_adaptive(
                 len(token_ids),
                 midpoint,
                 len(token_ids) - midpoint,
-                compact_error(root),
+                compact_error(exc.__cause__ or exc),
             )
             left = fetch_chunk_adaptive(
                 pool,
@@ -1073,6 +1129,13 @@ def paths_collide(first: Path, second: Path) -> bool:
         return False
 
 
+def validate_output_path(path: Path) -> None:
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Output destination is not a regular file: {path}")
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"Output destination is a dangling symlink: {path}")
+
+
 def process(args: argparse.Namespace) -> int:
     if args.resume and args.clear_output:
         raise ValueError("--resume and --clear-output cannot be used together")
@@ -1103,6 +1166,7 @@ def process(args: argparse.Namespace) -> int:
     abi = load_abi(args.abi)
     wallets, invalid_wallets = read_wallets(args.wallets, strict=args.strict_wallets)
     output_path = Path(args.output)
+    validate_output_path(output_path)
     input_paths = [Path(args.wallets)]
     if args.token_file:
         input_paths.append(Path(args.token_file))
@@ -1112,6 +1176,7 @@ def process(args: argparse.Namespace) -> int:
         raise ValueError("--output must not overwrite a wallet, token, or ABI input file")
     if args.invalid_wallets_output:
         report_path = Path(args.invalid_wallets_output)
+        validate_output_path(report_path)
         if paths_collide(report_path, output_path) or any(
             paths_collide(report_path, source) for source in input_paths
         ):
@@ -1135,8 +1200,9 @@ def process(args: argparse.Namespace) -> int:
         raise ValueError("No valid wallet addresses found")
 
     if args.resume:
-        repair_truncated_jsonl_tail(output_path)
-        resume_state = load_resume_state(output_path, token_ids=token_ids)
+        resume_state = load_resume_state(
+            output_path, token_ids=token_ids, allow_truncated_tail=True
+        )
     else:
         resume_state = ResumeState(set(), None)
 
@@ -1165,6 +1231,11 @@ def process(args: argparse.Namespace) -> int:
     block_identifier = resolve_block(args, pool, resume_state.metadata)
     ensure_contract(pool, contract_address, block_identifier)
 
+    # Do not mutate a resume file until its identity and snapshot have passed
+    # validation; otherwise even a mismatched invocation could truncate it.
+    if args.resume:
+        repair_truncated_jsonl_tail(output_path)
+
     metadata = {
         "schema": JSONL_SCHEMA,
         "scan_id": scan_id,
@@ -1175,6 +1246,10 @@ def process(args: argparse.Namespace) -> int:
         "block": block_identifier,
         "created_at": int(time.time()),
     }
+
+    if resume_state.metadata is not None:
+        # Keep the exact stored contract spelling in newly appended rows.
+        metadata = resume_state.metadata
 
     completed = resume_state.completed_wallets if args.resume else set()
     wallets_to_scan = [wallet for wallet in wallets if wallet.lower() not in completed]
@@ -1219,7 +1294,7 @@ def process(args: argparse.Namespace) -> int:
                 "wallet": wallet,
                 "ok": True,
                 "scan_id": scan_id,
-                "contract": contract_address,
+                "contract": metadata["contract"],
                 "chain_id": effective_chain_id,
                 "block": block_identifier,
                 "checked_token_count": len(token_ids),
@@ -1232,13 +1307,15 @@ def process(args: argparse.Namespace) -> int:
                 "elapsed_ms": round((time.monotonic() - wallet_started) * 1000),
                 "timestamp": int(time.time()),
             }
+        except ScanCancelled:
+            raise
         except Exception as exc:
             LOG.error("Wallet failed: %s | %s", wallet, compact_error(exc))
             return {
                 "wallet": wallet,
                 "ok": False,
                 "scan_id": scan_id,
-                "contract": contract_address,
+                "contract": metadata["contract"],
                 "chain_id": effective_chain_id,
                 "block": block_identifier,
                 "checked_token_count": len(token_ids),
@@ -1275,7 +1352,7 @@ def process(args: argparse.Namespace) -> int:
                 executor,
                 scan_one,
                 wallets_to_scan,
-                max_pending=max(args.workers, args.workers * 2),
+                max_pending=args.workers * 2,
             )
 
         try:
@@ -1305,6 +1382,11 @@ def process(args: argparse.Namespace) -> int:
                     result.get("elapsed_ms", 0),
                     batch_sizer.get(),
                 )
+        except BaseException:
+            # Running threads cannot be forcibly terminated; stop subsequent
+            # calls and interrupt backoff/cooldown waits before joining them.
+            pool.cancel()
+            raise
         finally:
             if executor is not None:
                 executor.shutdown(wait=True, cancel_futures=True)
@@ -1352,7 +1434,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--chain-id",
         type=int,
-        default=int(os.getenv("CHAIN_ID", str(DEFAULT_CHAIN_ID))),
+        default=os.getenv("CHAIN_ID", str(DEFAULT_CHAIN_ID)),
         help="Expected chain ID; use -1 to auto-detect (RPC endpoints must still agree)",
     )
     parser.add_argument(
@@ -1363,34 +1445,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--chunk-size",
         type=int,
-        default=int(os.getenv("CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE))),
+        default=os.getenv("CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE)),
     )
     parser.add_argument(
         "--workers",
         type=int,
-        default=int(os.getenv("WORKERS", str(DEFAULT_WORKERS))),
+        default=os.getenv("WORKERS", str(DEFAULT_WORKERS)),
         help="Wallets scanned concurrently (default: %(default)s)",
     )
     parser.add_argument(
         "--retries",
         type=int,
-        default=int(os.getenv("RETRIES", str(DEFAULT_RETRIES))),
+        default=os.getenv("RETRIES", str(DEFAULT_RETRIES)),
     )
     parser.add_argument(
         "--retry-sleep",
         type=float,
-        default=float(os.getenv("RETRY_SLEEP", str(DEFAULT_RETRY_SLEEP))),
+        default=os.getenv("RETRY_SLEEP", str(DEFAULT_RETRY_SLEEP)),
     )
     parser.add_argument(
         "--rpc-cooldown",
         type=float,
-        default=float(os.getenv("RPC_COOLDOWN", str(DEFAULT_RPC_COOLDOWN))),
+        default=os.getenv("RPC_COOLDOWN", str(DEFAULT_RPC_COOLDOWN)),
         help="Base cooldown in seconds for a failing RPC endpoint",
     )
     parser.add_argument(
         "--request-timeout",
         type=int,
-        default=int(os.getenv("REQUEST_TIMEOUT", str(DEFAULT_TIMEOUT))),
+        default=os.getenv("REQUEST_TIMEOUT", str(DEFAULT_TIMEOUT)),
     )
     parser.add_argument("--format", choices=("jsonl", "text"), default="jsonl")
     parser.add_argument("--no-batch", action="store_true", help="Use balanceOf only")
@@ -1409,6 +1491,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     try:
+        load_dotenv()
         args = parse_args()
         setup_logging(args.log_level)
         return process(args)
